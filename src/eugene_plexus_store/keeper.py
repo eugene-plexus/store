@@ -908,9 +908,16 @@ class Keeper:
             counts.add(self._release_blobs(connection, [row["sha256"] for row in files]))
             # Row 54: stored responses, and conversations with their items, by the
             # same clause (both carry owner, generation and expires_at).
-            counts.responses = connection.execute(
-                f"DELETE FROM responses WHERE {where}", values
-            ).rowcount
+            ended_responses = [
+                row["id"]
+                for row in connection.execute(f"SELECT id FROM responses WHERE {where}", values)
+            ]
+            for response_id in ended_responses:
+                connection.execute(
+                    "DELETE FROM response_items WHERE response_id = ?", (response_id,)
+                )
+            connection.execute(f"DELETE FROM responses WHERE {where}", values)
+            counts.responses = len(ended_responses)
             ended = [
                 row["id"]
                 for row in connection.execute(f"SELECT id FROM conversations WHERE {where}", values)

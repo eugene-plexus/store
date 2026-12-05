@@ -27,12 +27,14 @@ chain, and the read says which one (409), rather than rebuild a
 conversation with a hole in it.
 
 **Nothing is read whole before its size is known** (second-model review):
-a page of a conversation is a page in SQL, and a chain or a conversation read
-back to be continued is summed (`item_bytes`, `bytes`) before a row of it is
-fetched, its first link included. Every byte written takes room under the
-quota first: a response kept in a conversation counts its copy there too,
-and a conversation's metadata counts when it grows. An item's id has
-OpenAI's shape (a prefix and hex digits), and no error repeats one.
+a page of a conversation or a response's input items is keyset-paginated in
+SQL (`WHERE` keyset bounds + `ORDER BY` + `LIMIT`), and a chain or a
+conversation read back to be continued is summed (`item_bytes`, `bytes`)
+before a row of it is fetched, its first link included. Every byte written
+takes room under the quota first: a response kept in a conversation counts
+its copy there too, and a conversation's metadata counts when it grows. An
+item's id has OpenAI's shape (a prefix and hex digits), and no error repeats
+one.
 
 **A conversation is kept until it is deleted**, as OpenAI keeps one (Troy's
 standing rule: full compatibility by default). An expert may set
@@ -142,20 +144,15 @@ def _cursor(after: str | None) -> str | None:
     return after
 
 
-def _page(
-    items: Sequence[dict[str, Any]], *, limit: int, order: str, after: str | None
-) -> dict[str, Any]:
-    """One page of `items` (oldest first, already bounded in size), in `order`."""
-    ordered = list(items) if _order(order) else list(reversed(items))
-    limit = max(1, min(int(limit), 100))
-    start = 0
-    if _cursor(after) is not None:
-        place = next((i for i, item in enumerate(ordered) if item.get("id") == after), None)
-        if place is None:
-            raise _bad_cursor()
-        start = place + 1
-    page = ordered[start : start + limit]
-    return {"data": page, "hasMore": start + limit < len(ordered)}
+def _clamp_limit(limit: int) -> int:
+    return max(1, min(int(limit), 100))
+
+
+_InputSegment = tuple[str, str, int]
+"""A source of response input items:
+- `("conversation", conversation_id, below_position)`
+- `("response", response_id, include_output_flag)` (0 = input only, 1 = input + output).
+"""
 
 
 class Responses:
@@ -342,12 +339,35 @@ class Responses:
                         self.keeper._next_generation(connection),
                     ),
                 )
+                self._insert_response_items(connection, ident, owner, given, made)
                 if conversation is not None:
                     self._append(connection, owner, conversation, [*given, *made])
                 row = connection.execute(
                     "SELECT * FROM responses WHERE id = ?", (ident,)
                 ).fetchone()
                 return self._meta(row)
+
+    @staticmethod
+    def _insert_response_items(
+        connection: sqlite3.Connection,
+        response_id: str,
+        owner: str,
+        given: Sequence[dict[str, Any]],
+        made: Sequence[dict[str, Any]],
+    ) -> None:
+        rows = [
+            (response_id, 0, position, item["id"], owner, _dumps(item))
+            for position, item in enumerate(given)
+        ] + [
+            (response_id, 1, position, item["id"], owner, _dumps(item))
+            for position, item in enumerate(made)
+        ]
+        if rows:
+            connection.executemany(
+                "INSERT INTO response_items (response_id, part, position, id, owner, item) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                rows,
+            )
 
     def _outlive(self, connection: sqlite3.Connection, owner: str, ident: str, ends: int) -> None:
         """Every response before this one in its chain ends no sooner than `ends`."""
@@ -374,6 +394,7 @@ class Responses:
     def delete(self, owner: str, ident: str) -> dict[str, Any]:
         with self.database.transaction() as connection:
             row = self._owned_response(owner, ident)
+            connection.execute("DELETE FROM response_items WHERE response_id = ?", (row["id"],))
             connection.execute("DELETE FROM responses WHERE id = ?", (row["id"],))
         return {"id": row["id"], "deleted": True}
 
@@ -516,16 +537,147 @@ class Responses:
             "hadInstructions": bool(had),
         }
 
+    @staticmethod
+    def _find_input_cursor(
+        connection: sqlite3.Connection,
+        owner: str,
+        walk: Sequence[_InputSegment],
+        after: str,
+        *,
+        ascending: bool,
+    ) -> tuple[int, tuple[int, ...]]:
+        """Locate `after` in walk order using indexed lookups; raise 400 if absent."""
+        direction = "ASC" if ascending else "DESC"
+        for seg_index, (kind, target_id, bound) in enumerate(walk):
+            if kind == "conversation":
+                row = connection.execute(
+                    "SELECT position FROM conversation_items "
+                    "WHERE conversation_id = ? AND owner = ? AND id = ? AND position < ?",
+                    (target_id, owner, after, bound),
+                ).fetchone()
+                if row is not None:
+                    return seg_index, (int(row["position"]),)
+            else:
+                part_clause = "" if bound else " AND part = 0"
+                row = connection.execute(
+                    "SELECT part, position FROM response_items "
+                    f"WHERE response_id = ? AND owner = ? AND id = ?{part_clause} "
+                    f"ORDER BY part {direction}, position {direction} LIMIT 1",
+                    (target_id, owner, after),
+                ).fetchone()
+                if row is not None:
+                    return seg_index, (int(row["part"]), int(row["position"]))
+        raise _bad_cursor()
+
+    @staticmethod
+    def _fetch_input_page(
+        connection: sqlite3.Connection,
+        owner: str,
+        walk: Sequence[_InputSegment],
+        *,
+        start_seg: int,
+        anchor_key: tuple[int, ...] | None,
+        fetch_count: int,
+        ascending: bool,
+    ) -> list[str]:
+        """Fetch up to `fetch_count` raw JSON item strings via SQLite keyset bounds."""
+        direction = "ASC" if ascending else "DESC"
+        raw_items: list[str] = []
+        remaining = fetch_count
+        for seg_index in range(start_seg, len(walk)):
+            if remaining <= 0:
+                break
+            kind, target_id, bound = walk[seg_index]
+            is_anchor = anchor_key is not None and seg_index == start_seg
+            if kind == "conversation":
+                clauses = "conversation_id = ? AND owner = ?"
+                params: list[Any] = [target_id, owner]
+                if is_anchor:
+                    assert anchor_key is not None
+                    (anchor_pos,) = anchor_key
+                    if ascending:
+                        clauses += " AND position > ? AND position < ?"
+                        params.extend([anchor_pos, bound])
+                    else:
+                        clauses += " AND position < ?"
+                        params.append(min(anchor_pos, bound))
+                else:
+                    clauses += " AND position < ?"
+                    params.append(bound)
+                rows = connection.execute(
+                    f"SELECT item FROM conversation_items WHERE {clauses} "
+                    f"ORDER BY position {direction} LIMIT ?",
+                    (*params, remaining),
+                ).fetchall()
+            else:
+                clauses = "response_id = ? AND owner = ?"
+                params = [target_id, owner]
+                if not bound:
+                    clauses += " AND part = 0"
+                if is_anchor:
+                    assert anchor_key is not None
+                    anchor_part, anchor_pos = anchor_key
+                    if not bound:
+                        clauses += " AND position > ?" if ascending else " AND position < ?"
+                        params.append(anchor_pos)
+                    else:
+                        clauses += (
+                            " AND (part, position) > (?, ?)"
+                            if ascending
+                            else " AND (part, position) < (?, ?)"
+                        )
+                        params.extend([anchor_part, anchor_pos])
+                rows = connection.execute(
+                    f"SELECT item FROM response_items WHERE {clauses} "
+                    f"ORDER BY part {direction}, position {direction} LIMIT ?",
+                    (*params, remaining),
+                ).fetchall()
+            for row in rows:
+                raw_items.append(row["item"])
+            remaining -= len(rows)
+        return raw_items
+
     def input_items(
         self, owner: str, ident: str, *, limit: int, order: str, after: str | None
     ) -> dict[str, Any]:
         """What the model was given for response `ident`: the conversation its chain
         began in, up to where it was read, every earlier link's items, then its own
-        input. Bounded as a continuation is (`MAX_CONTEXT_BYTES`)."""
-        _order(order)
+        input. Paginated directly in SQLite with keyset bounds and `LIMIT (limit + 1)`."""
+        self.keeper.check_owner(owner)
+        ascending = _order(order)
+        _cursor(after)
+        limit = _clamp_limit(limit)
         with self.database.lock:
-            _links, items, _total = self._history(owner, ident, last_output=False, strict=False)
-        return _page(items, limit=limit, order=order, after=after)
+            links = self._links(owner, ident)
+            conversation, below, opening = self._opening(owner, links[-1], strict=False)
+            total = opening + sum(int(link["item_bytes"]) for link in links)
+            if total > MAX_CONTEXT_BYTES:
+                raise self._too_large(total)
+            segments: list[_InputSegment] = []
+            if conversation is not None and below > 0:
+                segments.append(("conversation", conversation, below))
+            oldest_first = list(reversed(links))
+            last_index = len(oldest_first) - 1
+            for index, link in enumerate(oldest_first):
+                segments.append(("response", link["id"], 1 if index < last_index else 0))
+            walk = segments if ascending else list(reversed(segments))
+            start_seg = 0
+            anchor_key: tuple[int, ...] | None = None
+            if after is not None:
+                start_seg, anchor_key = self._find_input_cursor(
+                    self.database.connection, owner, walk, after, ascending=ascending
+                )
+            raw_items = self._fetch_input_page(
+                self.database.connection,
+                owner,
+                walk,
+                start_seg=start_seg,
+                anchor_key=anchor_key,
+                fetch_count=limit + 1,
+                ascending=ascending,
+            )
+            page = [json.loads(text) for text in raw_items[:limit]]
+        return {"data": page, "hasMore": len(raw_items) > limit}
 
     # -- conversations ---------------------------------------------------------
 
@@ -574,10 +726,13 @@ class Responses:
         )
         return list(items)
 
-    def _place(self, connection: sqlite3.Connection, conversation: str, item: str) -> int:
+    def _place(
+        self, connection: sqlite3.Connection, conversation: str, owner: str, item: str
+    ) -> int:
         row = connection.execute(
-            "SELECT position FROM conversation_items WHERE conversation_id = ? AND id = ?",
-            (conversation, item),
+            "SELECT position FROM conversation_items "
+            "WHERE conversation_id = ? AND owner = ? AND id = ?",
+            (conversation, owner, item),
         ).fetchone()
         if row is None:
             raise _bad_cursor()
@@ -661,7 +816,7 @@ class Responses:
     ) -> dict[str, Any]:
         """One page, read as one page: never the whole conversation (review)."""
         ascending = _order(order)
-        limit = max(1, min(int(limit), 100))
+        limit = _clamp_limit(limit)
         with self.database.lock:
             self._owned_conversation(owner, ident)
             clauses = "conversation_id = ? AND owner = ?"
@@ -669,7 +824,7 @@ class Responses:
             if _cursor(after) is not None:
                 assert after is not None
                 clauses += " AND position > ?" if ascending else " AND position < ?"
-                values.append(self._place(self.database.connection, ident, after))
+                values.append(self._place(self.database.connection, ident, owner, after))
             rows = self.database.connection.execute(
                 f"SELECT item FROM conversation_items WHERE {clauses} "
                 f"ORDER BY position {'ASC' if ascending else 'DESC'} LIMIT ?",

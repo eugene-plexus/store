@@ -179,8 +179,47 @@ def _schema_2(connection: sqlite3.Connection) -> None:
     )
 
 
+def _schema_3(connection: sqlite3.Connection) -> None:
+    """Normalized response items and composite indexes for SQLite keyset pagination.
+
+    Stores each response's `input` (`part = 0`) and `output` (`part = 1`) items
+    as indexed rows so `GET /v1/responses/{id}/input_items` paginates with SQL
+    `WHERE` keyset bounds + `ORDER BY` + `LIMIT (limit + 1)` instead of loading
+    every chain item into Python memory. Backfills any responses kept under
+    schema 2."""
+    _run(
+        connection,
+        """
+        CREATE TABLE response_items (
+            response_id TEXT NOT NULL,
+            part INTEGER NOT NULL CHECK (part IN (0, 1)),
+            position INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            item TEXT NOT NULL,
+            PRIMARY KEY (response_id, part, position)
+        );
+        CREATE INDEX response_items_in_order
+            ON response_items(response_id, owner, part, position);
+        CREATE INDEX response_items_by_id
+            ON response_items(response_id, owner, id, part, position);
+        CREATE INDEX response_items_by_owner ON response_items(owner);
+        CREATE INDEX conversation_items_by_owner_position
+            ON conversation_items(conversation_id, owner, position);
+        INSERT INTO response_items (response_id, part, position, id, owner, item)
+        SELECT r.id, 0, CAST(j.key AS INTEGER), COALESCE(json_extract(j.value, '$.id'), ''),
+               r.owner, j.value
+        FROM responses r, json_each(r.input) j;
+        INSERT INTO response_items (response_id, part, position, id, owner, item)
+        SELECT r.id, 1, CAST(j.key AS INTEGER), COALESCE(json_extract(j.value, '$.id'), ''),
+               r.owner, j.value
+        FROM responses r, json_each(r.output) j
+        """,
+    )
+
+
 #: Schema N is made by MIGRATIONS[N - 1]. Append; never edit one that shipped.
-MIGRATIONS: Sequence[Callable[[sqlite3.Connection], None]] = (_schema_1, _schema_2)
+MIGRATIONS: Sequence[Callable[[sqlite3.Connection], None]] = (_schema_1, _schema_2, _schema_3)
 
 #: The tables that hold an owner's rows, for removal: from the database
 #: and from every `.bak` copy.
@@ -189,6 +228,7 @@ OWNER_TABLES = (
     "uploads",
     "parts",
     "responses",
+    "response_items",
     "conversations",
     "conversation_items",
     "removed",

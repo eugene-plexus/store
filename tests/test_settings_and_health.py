@@ -107,14 +107,74 @@ def test_a_row_53_store_gains_the_response_tables_and_keeps_its_files(tmp_path: 
     second = database.Database(folder)
     second.open()
     try:
-        assert second.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert second.connection.execute("PRAGMA user_version").fetchone()[0] == len(
+            database.MIGRATIONS
+        )
         assert second.connection.execute("SELECT id FROM files").fetchone()[0] == "file-1"
         assert second.connection.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 0
+        assert second.connection.execute("SELECT COUNT(*) FROM response_items").fetchone()[0] == 0
     finally:
         second.close()
     assert (folder / "store.sqlite3.schema-1.bak").is_file()
     copy = sqlite3.connect(folder / "store.sqlite3.schema-1.bak")
     try:
         assert copy.execute("SELECT id FROM files").fetchone()[0] == "file-1"
+    finally:
+        copy.close()
+
+
+def test_schema_2_migrates_response_items_and_keeps_backup(tmp_path: Path) -> None:
+    """Schema 2 moves to schema 3 in place, backfilling `response_items` from
+    existing `responses` JSON so keyset pagination works on upgraded stores."""
+    import json
+    import sqlite3
+
+    from eugene_plexus_store import database
+
+    folder = tmp_path / "store"
+    migrations = database.MIGRATIONS
+    database.MIGRATIONS = migrations[:2]
+    in_items = [
+        {"id": "msg_" + "1" * 16, "type": "message", "role": "user", "content": []},
+        {"id": "msg_" + "2" * 16, "type": "message", "role": "user", "content": []},
+    ]
+    out_items = [
+        {"id": "msg_" + "3" * 16, "type": "message", "role": "assistant", "content": []},
+    ]
+    try:
+        first = database.Database(folder)
+        first.open()
+        first.connection.execute(
+            "INSERT INTO responses (id, owner, model, status, previous_id, root_id, depth, "
+            "conversation_id, conversation_position, input, output, body, instructions, "
+            "item_bytes, bytes, created_at, expires_at, generation) VALUES "
+            "(?, 'person:a', 'm', 'completed', NULL, ?, 0, NULL, NULL, ?, ?, '{}', 0, 10, 10, "
+            "1, NULL, 1)",
+            ("resp_" + "a" * 32, "resp_" + "a" * 32, json.dumps(in_items), json.dumps(out_items)),
+        )
+        first.close()
+    finally:
+        database.MIGRATIONS = migrations
+
+    second = database.Database(folder)
+    second.open()
+    try:
+        assert second.connection.execute("PRAGMA user_version").fetchone()[0] == len(
+            database.MIGRATIONS
+        )
+        rows = second.connection.execute(
+            "SELECT part, position, id, owner FROM response_items ORDER BY part, position"
+        ).fetchall()
+        assert [(r["part"], r["position"], r["id"], r["owner"]) for r in rows] == [
+            (0, 0, "msg_" + "1" * 16, "person:a"),
+            (0, 1, "msg_" + "2" * 16, "person:a"),
+            (1, 0, "msg_" + "3" * 16, "person:a"),
+        ]
+    finally:
+        second.close()
+    assert (folder / "store.sqlite3.schema-2.bak").is_file()
+    copy = sqlite3.connect(folder / "store.sqlite3.schema-2.bak")
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM responses").fetchone()[0] == 1
     finally:
         copy.close()

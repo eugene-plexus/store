@@ -113,6 +113,7 @@ def test_expired_responses_are_gone(
     assert report.status_code == 200, report.text
     assert report.json()["responses"] == 1
     assert _rows(settings, "responses") == 0
+    assert _rows(settings, "response_items") == 0
 
 
 def test_another_owners_response_is_the_missing_404(as_owner: Callable[[str], Caller]) -> None:
@@ -396,7 +397,7 @@ def test_a_removed_persons_responses_and_conversations_are_hidden_then_deleted(
         "/v1/removals/delete", headers=operator, json={"owner": "person:alice"}
     ).json()
     assert deleted["responses"] == 1 and deleted["conversations"] == 1
-    for table in ("responses", "conversations", "conversation_items"):
+    for table in ("responses", "response_items", "conversations", "conversation_items"):
         assert _rows(settings, table, "person:alice") == 0
     assert bob.get(f"/v1/responses/{his}").status_code == 200
 
@@ -659,3 +660,334 @@ def test_a_turn_is_given_the_conversation_as_it_read_it(
     many = [_message("user", f"n{n}") for n in range(30)]
     added = alice.post(f"/v1/conversations/{ident}/items", json={"items": many})
     assert added.status_code == 201, added.text
+
+
+# --- TD-8: SQLite keyset pagination ------------------------------------------------
+
+
+def _keep_many(
+    caller: Caller,
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    *,
+    previous: str | None = None,
+    conversation: str | None = None,
+) -> str:
+    ident = _rid()
+    body: dict[str, Any] = {
+        "id": ident,
+        "model": "m",
+        "status": "completed",
+        "input": inputs,
+        "output": outputs,
+        "response": {"id": ident, "object": "response", "status": "completed", "model": "m"},
+    }
+    if previous is not None:
+        body["previousResponseId"] = previous
+    if conversation is not None:
+        body["conversationId"] = conversation
+    kept = caller.post("/v1/responses", json=body)
+    assert kept.status_code == 201, kept.text
+    return ident
+
+
+def _walk_pages(
+    caller: Caller, path: str, *, limit: int, order: str
+) -> tuple[list[dict[str, Any]], list[tuple[int, bool]]]:
+    collected: list[dict[str, Any]] = []
+    pages: list[tuple[int, bool]] = []
+    after: str | None = None
+    while True:
+        params: dict[str, Any] = {"limit": limit, "order": order}
+        if after is not None:
+            params["after"] = after
+        resp = caller.get(path, params=params)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert set(body) == {"data", "hasMore"}
+        data = body["data"]
+        pages.append((len(data), body["hasMore"]))
+        collected.extend(data)
+        if not body["hasMore"]:
+            break
+        assert data, "hasMore was True on an empty page"
+        after = data[-1]["id"]
+    return collected, pages
+
+
+def test_input_items_keyset_pagination_asc_desc_and_exact_boundaries(
+    as_owner: Callable[[str], Caller],
+) -> None:
+    alice = as_owner("person:alice")
+    conv = alice.post(
+        "/v1/conversations",
+        json={"items": [_message("user", "c0"), _message("assistant", "c1")]},
+    ).json()["id"]
+    r1 = _keep_many(
+        alice,
+        [_message("user", "r1_in0"), _message("user", "r1_in1")],
+        [_message("assistant", "r1_out0")],
+        conversation=conv,
+    )
+    r2 = _keep_many(
+        alice,
+        [_message("user", "r2_in0")],
+        [_message("assistant", "r2_out0"), _message("assistant", "r2_out1")],
+        previous=r1,
+    )
+    r3 = _keep_many(
+        alice,
+        [_message("user", "r3_in0"), _message("user", "r3_in1")],
+        [_message("assistant", "r3_out0")],
+        previous=r2,
+    )
+    expected_asc = [
+        "c0",
+        "c1",
+        "r1_in0",
+        "r1_in1",
+        "r1_out0",
+        "r2_in0",
+        "r2_out0",
+        "r2_out1",
+        "r3_in0",
+        "r3_in1",
+    ]
+    path = f"/v1/responses/{r3}/input_items"
+
+    for limit in (1, 2, 3, 5, 9, 10, 11, 100):
+        asc_items, asc_pages = _walk_pages(alice, path, limit=limit, order="asc")
+        assert _texts(asc_items) == expected_asc
+        desc_items, desc_pages = _walk_pages(alice, path, limit=limit, order="desc")
+        assert _texts(desc_items) == list(reversed(expected_asc))
+        # Exact page boundary check: 10 items with limit=10 -> single page, hasMore=False;
+        # limit=5 -> two full pages, second has hasMore=False; limit=9 -> [9/True, 1/False].
+        if limit == 10:
+            assert asc_pages == [(10, False)]
+            assert desc_pages == [(10, False)]
+        elif limit == 5:
+            assert asc_pages == [(5, True), (5, False)]
+            assert desc_pages == [(5, True), (5, False)]
+        elif limit == 9:
+            assert asc_pages == [(9, True), (1, False)]
+            assert desc_pages == [(9, True), (1, False)]
+        elif limit == 11:
+            assert asc_pages == [(10, False)]
+            assert desc_pages == [(10, False)]
+
+    # Cursor at the final item returns empty data with hasMore=False.
+    last_asc = asc_items[-1]["id"]
+    tail = alice.get(path, params={"limit": 5, "order": "asc", "after": last_asc}).json()
+    assert tail == {"data": [], "hasMore": False}
+    last_desc = desc_items[-1]["id"]
+    head = alice.get(path, params={"limit": 5, "order": "desc", "after": last_desc}).json()
+    assert head == {"data": [], "hasMore": False}
+
+    # Empty response input has empty page and rejects any cursor.
+    empty_id = _keep_many(alice, [], [_message("assistant", "nothing")])
+    assert alice.get(f"/v1/responses/{empty_id}/input_items").json() == {
+        "data": [],
+        "hasMore": False,
+    }
+    assert (
+        alice.get(
+            f"/v1/responses/{empty_id}/input_items", params={"after": "msg_" + "0" * 16}
+        ).status_code
+        == 400
+    )
+
+
+def test_keyset_cursor_stability_across_inserts_and_deletes(
+    as_owner: Callable[[str], Caller],
+) -> None:
+    alice = as_owner("person:alice")
+    initial = [_message("user", f"m{i}") for i in range(6)]
+    conv = alice.post("/v1/conversations", json={"items": initial}).json()["id"]
+
+    # Walk ascending: take first 2 items (m0, m1), anchor on m1.
+    first = alice.get(f"/v1/conversations/{conv}/items", params={"limit": 2, "order": "asc"}).json()
+    assert _texts(first["data"]) == ["m0", "m1"] and first["hasMore"] is True
+    cursor = first["data"][-1]["id"]
+
+    # Delete an item before the cursor (m0), delete an item after it (m3), and append new items.
+    assert alice.delete(f"/v1/conversations/{conv}/items/{initial[0]['id']}").status_code == 200
+    assert alice.delete(f"/v1/conversations/{conv}/items/{initial[3]['id']}").status_code == 200
+    assert (
+        alice.post(
+            f"/v1/conversations/{conv}/items",
+            json={"items": [_message("user", "m6"), _message("user", "m7")]},
+        ).status_code
+        == 201
+    )
+
+    # Resuming from m1 continues cleanly at m2 (no skip, no duplicate) and sees m6, m7.
+    rest: list[dict[str, Any]] = []
+    after: str | None = cursor
+    while True:
+        page = alice.get(
+            f"/v1/conversations/{conv}/items",
+            params={"limit": 2, "order": "asc", "after": after},
+        ).json()
+        rest.extend(page["data"])
+        if not page["hasMore"]:
+            break
+        after = page["data"][-1]["id"]
+    assert _texts(rest) == ["m2", "m4", "m5", "m6", "m7"]
+
+    # Descending cursor stability: anchor on m5, append m8, delete m4.
+    desc_first = alice.get(
+        f"/v1/conversations/{conv}/items", params={"limit": 3, "order": "desc"}
+    ).json()
+    assert _texts(desc_first["data"]) == ["m7", "m6", "m5"] and desc_first["hasMore"] is True
+    desc_cursor = desc_first["data"][-1]["id"]
+    assert (
+        alice.post(
+            f"/v1/conversations/{conv}/items", json={"items": [_message("user", "m8")]}
+        ).status_code
+        == 201
+    )
+    assert alice.delete(f"/v1/conversations/{conv}/items/{initial[4]['id']}").status_code == 200
+    desc_next = alice.get(
+        f"/v1/conversations/{conv}/items",
+        params={"limit": 10, "order": "desc", "after": desc_cursor},
+    ).json()
+    assert _texts(desc_next["data"]) == ["m2", "m1"] and desc_next["hasMore"] is False
+
+    # Deleting the cursor item itself yields 400 Bad cursor.
+    assert alice.delete(f"/v1/conversations/{conv}/items/{desc_cursor}").status_code == 200
+    gone_cursor = alice.get(
+        f"/v1/conversations/{conv}/items",
+        params={"limit": 2, "order": "desc", "after": desc_cursor},
+    )
+    assert gone_cursor.status_code == 400
+
+    # Input-items cursor stability when conversation receives later items and a prior item is deleted.
+    resp_id = _keep_many(
+        alice,
+        [_message("user", "q0"), _message("user", "q1")],
+        [_message("assistant", "a0")],
+        conversation=conv,
+    )
+    p1 = alice.get(
+        f"/v1/responses/{resp_id}/input_items", params={"limit": 2, "order": "asc"}
+    ).json()
+    assert _texts(p1["data"]) == ["m1", "m2"] and p1["hasMore"] is True
+    # Append more items to conversation after resp_id was kept; resp_id's input_items must not shift.
+    assert (
+        alice.post(
+            f"/v1/conversations/{conv}/items", json={"items": [_message("user", "later")]}
+        ).status_code
+        == 201
+    )
+    p2 = alice.get(
+        f"/v1/responses/{resp_id}/input_items",
+        params={"limit": 10, "order": "asc", "after": p1["data"][-1]["id"]},
+    ).json()
+    assert _texts(p2["data"]) == ["m6", "m7", "m8", "q0", "q1"] and p2["hasMore"] is False
+
+
+def test_input_items_large_dataset_bounded_reads_and_owner_isolation(
+    client: TestClient,
+    as_owner: Callable[[str], Caller],
+    monkeypatch: Any,
+    settings: Settings,
+) -> None:
+    alice = as_owner("person:alice")
+    bob = as_owner("person:bob")
+
+    # Build a large history: 120 conversation items + chain of 2 responses with 200 input items.
+    conv = alice.post("/v1/conversations", json={}).json()["id"]
+    for start in range(0, 120, 40):
+        batch = [_message("user", f"conv_{n}") for n in range(start, start + 40)]
+        assert (
+            alice.post(f"/v1/conversations/{conv}/items", json={"items": batch}).status_code == 201
+        )
+    r1 = _keep_many(
+        alice,
+        [_message("user", f"r1_in_{n}") for n in range(100)],
+        [_message("assistant", f"r1_out_{n}") for n in range(20)],
+        conversation=conv,
+    )
+    r2 = _keep_many(
+        alice,
+        [_message("user", f"r2_in_{n}") for n in range(200)],
+        [_message("assistant", "r2_out_0")],
+        previous=r1,
+    )
+    bob_resp = _keep_many(bob, [_message("user", "bob_only")], [_message("assistant", "bob_ans")])
+    bob_item_id = bob.get(f"/v1/responses/{bob_resp}/input_items").json()["data"][0]["id"]
+
+    # Bounded reads: fetching a page of 5 from 440 total items decodes only 5 items!
+    seen = _decodes(monkeypatch)
+    desc_page = alice.get(
+        f"/v1/responses/{r2}/input_items", params={"limit": 5, "order": "desc"}
+    ).json()
+    assert _texts(desc_page["data"]) == [f"r2_in_{n}" for n in range(199, 194, -1)]
+    assert desc_page["hasMore"] is True
+    assert len(seen) == 5, f"expected bounded 5 decodes, got {len(seen)}"
+
+    seen.clear()
+    next_desc = alice.get(
+        f"/v1/responses/{r2}/input_items",
+        params={"limit": 5, "order": "desc", "after": desc_page["data"][-1]["id"]},
+    ).json()
+    assert _texts(next_desc["data"]) == [f"r2_in_{n}" for n in range(194, 189, -1)]
+    assert next_desc["hasMore"] is True
+    assert len(seen) == 5, f"expected bounded 5 decodes, got {len(seen)}"
+
+    seen.clear()
+    asc_page = alice.get(
+        f"/v1/responses/{r2}/input_items", params={"limit": 5, "order": "asc"}
+    ).json()
+    assert _texts(asc_page["data"]) == [f"conv_{n}" for n in range(5)]
+    assert asc_page["hasMore"] is True
+    assert len(seen) == 5, f"expected bounded 5 decodes, got {len(seen)}"
+
+    # Max limit clamping (100) both via HTTP validation and direct store call.
+    assert alice.get(f"/v1/responses/{r2}/input_items", params={"limit": 101}).status_code == 400
+    from eugene_plexus_store.responses import Responses
+
+    direct = Responses(client.app.state.keeper).input_items(  # type: ignore[attr-defined]
+        "person:alice", r2, limit=500, order="desc", after=None
+    )
+    assert len(direct["data"]) == 100 and direct["hasMore"] is True
+
+    # Owner isolation: Bob cannot read Alice's input_items or use Alice's cursor;
+    # Alice cannot use Bob's item id as a cursor on her own response.
+    assert bob.get(f"/v1/responses/{r2}/input_items").status_code == 404
+    assert (
+        bob.get(
+            f"/v1/responses/{r2}/input_items", params={"after": desc_page["data"][0]["id"]}
+        ).status_code
+        == 404
+    )
+    assert (
+        alice.get(f"/v1/responses/{r2}/input_items", params={"after": bob_item_id}).status_code
+        == 400
+    )
+
+    # Deleting a response removes its normalized response_items rows too.
+    assert bob.delete(f"/v1/responses/{bob_resp}").status_code == 200
+    assert _rows(settings, "response_items", "person:bob") == 0
+
+    # Verify SQLite uses composite indexes (no table SCAN, no TEMP B-TREE) for keyset queries.
+    with sqlite3.connect(settings.data_folder() / "store.sqlite3") as connection:
+        plans = [
+            connection.execute(
+                "EXPLAIN QUERY PLAN SELECT item FROM response_items "
+                "WHERE response_id = ? AND owner = ? AND (part, position) < (?, ?) "
+                "ORDER BY part DESC, position DESC LIMIT ?",
+                (r1, "person:alice", 1, 5, 6),
+            ).fetchall(),
+            connection.execute(
+                "EXPLAIN QUERY PLAN SELECT item FROM conversation_items "
+                "WHERE conversation_id = ? AND owner = ? AND position > ? "
+                "ORDER BY position ASC LIMIT ?",
+                (conv, "person:alice", 10, 6),
+            ).fetchall(),
+        ]
+    for plan in plans:
+        detail = " | ".join(str(row[3]) for row in plan)
+        assert "USING INDEX" in detail, detail
+        assert "TEMP B-TREE" not in detail, detail
+        assert "SCAN " not in detail, detail
