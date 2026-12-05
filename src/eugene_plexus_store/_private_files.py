@@ -94,9 +94,7 @@ def write_private(
     payload = data.encode(encoding) if isinstance(data, str) else data
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
-    fd = os.open(
-        tmp, _FLAGS, (mode & PRIVATE_MODE) if os.name != "nt" else PRIVATE_MODE
-    )
+    fd = os.open(tmp, _FLAGS, (mode & PRIVATE_MODE) if os.name != "nt" else PRIVATE_MODE)
     try:
         try:
             out = os.fdopen(fd, "wb")

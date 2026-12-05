@@ -66,15 +66,9 @@ def spki_pin(der: bytes) -> str:
     spki = (
         x509.load_der_x509_certificate(der)
         .public_key()
-        .public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
+        .public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     )
-    return (
-        base64.urlsafe_b64encode(hashlib.sha256(spki).digest())
-        .rstrip(b"=")
-        .decode("ascii")
-    )
+    return base64.urlsafe_b64encode(hashlib.sha256(spki).digest()).rstrip(b"=").decode("ascii")
 
 
 def _hostport(host: str, port: int) -> str:
@@ -343,10 +337,7 @@ def _check_pin(machine: str, ssl_object: Any, table: MachineTable) -> None:
         return
     name = table.names.get(machine)
     now = time.perf_counter()
-    if (
-        now - _REFUSALS_LOGGED.get((machine, pin), -_REFUSAL_LOG_SECONDS)
-        >= _REFUSAL_LOG_SECONDS
-    ):
+    if now - _REFUSALS_LOGGED.get((machine, pin), -_REFUSAL_LOG_SECONDS) >= _REFUSAL_LOG_SECONDS:
         if len(_REFUSALS_LOGGED) > 512:
             _REFUSALS_LOGGED.clear()
         _REFUSALS_LOGGED[(machine, pin)] = now
@@ -400,9 +391,7 @@ class _PinnedStream(httpcore.AsyncNetworkStream):
     ) -> httpcore.AsyncNetworkStream:
         stream = await self._inner.start_tls(ssl_context, server_hostname, timeout)
         try:
-            _check_pin(
-                self._machine, stream.get_extra_info("ssl_object"), self._table()
-            )
+            _check_pin(self._machine, stream.get_extra_info("ssl_object"), self._table())
         except BaseException:
             await stream.aclose()
             raise
@@ -425,9 +414,7 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.AsyncNetworkStream:
-        stream = await self._inner.connect_tcp(
-            host, port, timeout, local_address, socket_options
-        )
+        stream = await self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
         return _PinnedStream(stream, _hostport(host, port), self._table)
 
     async def connect_unix_socket(
@@ -443,9 +430,7 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
 
 
 class _SyncPinnedStream(httpcore.NetworkStream):
-    def __init__(
-        self, inner: httpcore.NetworkStream, machine: str, table: TableSource
-    ) -> None:
+    def __init__(self, inner: httpcore.NetworkStream, machine: str, table: TableSource) -> None:
         self._inner, self._machine, self._table = inner, machine, table
 
     def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
@@ -465,9 +450,7 @@ class _SyncPinnedStream(httpcore.NetworkStream):
     ) -> httpcore.NetworkStream:
         stream = self._inner.start_tls(ssl_context, server_hostname, timeout)
         try:
-            _check_pin(
-                self._machine, stream.get_extra_info("ssl_object"), self._table()
-            )
+            _check_pin(self._machine, stream.get_extra_info("ssl_object"), self._table())
         except BaseException:
             stream.close()
             raise
@@ -490,9 +473,7 @@ class _SyncPinnedBackend(httpcore.NetworkBackend):
         local_address: str | None = None,
         socket_options: Any = None,
     ) -> httpcore.NetworkStream:
-        stream = self._inner.connect_tcp(
-            host, port, timeout, local_address, socket_options
-        )
+        stream = self._inner.connect_tcp(host, port, timeout, local_address, socket_options)
         return _SyncPinnedStream(stream, _hostport(host, port), self._table)
 
     def connect_unix_socket(
@@ -596,10 +577,7 @@ _HELD_BACK_LOGGED: dict[str, float] = {}
 def _log_held_back(origin: str, why: str) -> None:
     """Say it once in a while per address, not on every refresh."""
     now = time.perf_counter()
-    if (
-        now - _HELD_BACK_LOGGED.get(origin, -_REFUSAL_LOG_SECONDS)
-        >= _REFUSAL_LOG_SECONDS
-    ):
+    if now - _HELD_BACK_LOGGED.get(origin, -_REFUSAL_LOG_SECONDS) >= _REFUSAL_LOG_SECONDS:
         if len(_HELD_BACK_LOGGED) > 512:
             _HELD_BACK_LOGGED.clear()
         _HELD_BACK_LOGGED[origin] = now
@@ -668,9 +646,7 @@ class MachineTransport(httpx.AsyncBaseTransport):
 
     def _pinned_transport(self) -> httpx.AsyncHTTPTransport:
         if self._pinned is None:
-            transport = httpx.AsyncHTTPTransport(
-                verify=_machine_context(), trust_env=False
-            )
+            transport = httpx.AsyncHTTPTransport(verify=_machine_context(), trust_env=False)
             transport._pool = httpcore.AsyncConnectionPool(
                 **_pool_options(self._limits),
                 network_backend=_PinnedBackend(self._table),
@@ -703,9 +679,7 @@ class SyncMachineTransport(httpx.BaseTransport):
         listed_by: str | None = None,
         **options: Any,
     ) -> None:
-        self._plain = httpx.HTTPTransport(
-            verify=verify, limits=limits, trust_env=False, **options
-        )
+        self._plain = httpx.HTTPTransport(verify=verify, limits=limits, trust_env=False, **options)
         self._limits = limits
         self._table: TableSource = table or machine_table
         self._pinned: httpx.HTTPTransport | None = None
@@ -777,9 +751,7 @@ class SyncEgressTokenGuardTransport(httpx.BaseTransport):
         table: TableSource | None = None,
         **options: Any,
     ) -> None:
-        self._inner = httpx.HTTPTransport(
-            verify=verify, limits=limits, trust_env=True, **options
-        )
+        self._inner = httpx.HTTPTransport(verify=verify, limits=limits, trust_env=True, **options)
         self._table: TableSource = table or machine_table
 
     @property
@@ -804,18 +776,12 @@ def _machine_transport(kwargs: dict[str, Any], *, sync: bool = False) -> None:
     """Give an internal client the machine transport, unless the caller
     brought a transport of its own (a test's mock, a Unix socket)."""
     hop, listed_by = _machine_options(kwargs)
-    if (
-        kwargs.get("transport") is not None
-        or kwargs.get("mounts")
-        or kwargs.get("proxy")
-    ):
+    if kwargs.get("transport") is not None or kwargs.get("mounts") or kwargs.get("proxy"):
         return
     kwargs.pop("transport", None)
     options = {k: kwargs[k] for k in ("cert", "http1", "http2") if k in kwargs}
     cls = SyncMachineTransport if sync else MachineTransport
-    limits = kwargs.get("limits") or httpx.Limits(
-        max_connections=100, max_keepalive_connections=20
-    )
+    limits = kwargs.get("limits") or httpx.Limits(max_connections=100, max_keepalive_connections=20)
     kwargs["transport"] = cls(
         verify=kwargs["verify"], limits=limits, hop=hop, listed_by=listed_by, **options
     )
@@ -824,18 +790,12 @@ def _machine_transport(kwargs: dict[str, Any], *, sync: bool = False) -> None:
 def _egress_token_guard(kwargs: dict[str, Any], *, sync: bool = False) -> None:
     """Guard an egress client against sending an Eugene token in plain HTTP
     (specs#137), unless the caller brought a transport or proxy of its own."""
-    if (
-        kwargs.get("transport") is not None
-        or kwargs.get("mounts")
-        or kwargs.get("proxy")
-    ):
+    if kwargs.get("transport") is not None or kwargs.get("mounts") or kwargs.get("proxy"):
         return
     kwargs.pop("transport", None)
     options = {k: kwargs[k] for k in ("cert", "http1", "http2") if k in kwargs}
     cls = SyncEgressTokenGuardTransport if sync else EgressTokenGuardTransport
-    limits = kwargs.get("limits") or httpx.Limits(
-        max_connections=100, max_keepalive_connections=20
-    )
+    limits = kwargs.get("limits") or httpx.Limits(max_connections=100, max_keepalive_connections=20)
     kwargs["transport"] = cls(verify=kwargs["verify"], limits=limits, **options)
 
 
