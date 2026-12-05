@@ -39,10 +39,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import secrets
 import uuid
 from pathlib import Path
 
-__all__ = ["PRIVATE_MODE", "write_private_text"]
+__all__ = ["PRIVATE_MODE", "write_private", "write_private_text"]
 
 PRIVATE_MODE = 0o600
 """Owner read and write, nobody else anything."""
@@ -50,20 +51,28 @@ PRIVATE_MODE = 0o600
 # Without it a Windows descriptor is in the C runtime's text mode and
 # every "\n" we write becomes "\r\n". Zero, and so a no-op, elsewhere.
 _O_BINARY = getattr(os, "O_BINARY", 0)
+_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY
 
 
 def write_private_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
     """Replace `path` with `text`, readable by this account only.
 
-    Raises what the filesystem raises, after removing the temp file, so
-    no `.tmp` is left beside the target to be mistaken for something.
+    A symlinked target is written through: the real path is resolved first
+    and the temp lives beside it, so an operator who linked the file keeps
+    the link. Raises what the filesystem raises, after removing the temp
+    file.
     """
     target = Path(os.path.realpath(path))
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     data = text.encode(encoding)
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, PRIVATE_MODE)
+    fd = os.open(temporary, _FLAGS, PRIVATE_MODE)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -71,4 +80,32 @@ def write_private_text(path: Path, text: str, *, encoding: str = "utf-8") -> Non
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
+        raise
+
+
+def write_private(
+    path: Path, data: str | bytes, *, encoding: str = "utf-8", mode: int = PRIVATE_MODE
+) -> None:
+    """Replace `path` with `data`, created owner-only, atomically.
+
+    `mode` narrows it further, never wider (e.g. `0o400` for passphrase
+    files). Creates parent directories if missing.
+    """
+    payload = data.encode(encoding) if isinstance(data, str) else data
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    fd = os.open(tmp, _FLAGS, (mode & PRIVATE_MODE) if os.name != "nt" else PRIVATE_MODE)
+    try:
+        try:
+            out = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
         raise
