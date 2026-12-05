@@ -243,7 +243,7 @@ def set_machine_table(table: MachineTable | None) -> None:
     _TABLE_OVERRIDE = table
 
 
-def machine_table() -> MachineTable:
+def machine_table(*, recheck_seconds: float | None = None) -> MachineTable:
     """The table in effect: one installed in-process, else the file, re-read
     when it changes (checked at most once a second)."""
     global _TABLE_FILE, _TABLE_FROM_FILE, _TABLE_CHECKED
@@ -252,12 +252,9 @@ def machine_table() -> MachineTable:
     path = os.environ.get(MACHINE_PINS_ENV)
     if not path:
         return NO_TABLE
+    interval = _TABLE_RECHECK_SECONDS if recheck_seconds is None else recheck_seconds
     now = time.perf_counter()
-    if (
-        _TABLE_FILE is not None
-        and _TABLE_FILE[0] == path
-        and now - _TABLE_CHECKED < _TABLE_RECHECK_SECONDS
-    ):
+    if _TABLE_FILE is not None and _TABLE_FILE[0] == path and now - _TABLE_CHECKED < interval:
         return _TABLE_FROM_FILE
     with _LOCK:
         _TABLE_CHECKED = now
@@ -516,16 +513,19 @@ def _plain_refusal_message(
         )
     if egress:
         return (
-            f"Not sent to {origin}: {origin} is not in this install's machine list, and "
-            f"this machine never sends {carries} in plain HTTP to an outside host. "
-            "Use https:// or a key that is not an Eugene token."
+            f"Not sent to {origin}: {origin} is not in this install's machine list "
+            f"(this machine does not know yet whether {url.host} takes TLS), and the "
+            f"request carries {carries}, which never crosses in plain HTTP to an "
+            "outside host. Use https:// or a key that is not an Eugene token."
         )
     return (
-        f"Not sent to {origin}: {origin} is not in this install's machine list, and "
-        f"this machine never sends {carries} in plain HTTP to an unlisted host. "
-        "If it is another machine of this install, the next try after the machine list "
-        "names it goes over TLS; if it is an outside service (such as another Eugene "
-        "gateway), use https:// or a key that is not an Eugene token."
+        f"Not sent to {origin}: {origin} is not in this install's machine list "
+        f"(this machine does not know yet whether {url.host} takes TLS), and the "
+        f"request carries {carries}, which never crosses in plain HTTP to an "
+        "unlisted host. If it is another machine of this install, the next try "
+        "after the machine list names it goes over TLS; if it is an outside "
+        "service (such as another Eugene gateway), use https:// or a key that "
+        "is not an Eugene token."
     )
 
 
@@ -772,7 +772,9 @@ def _machine_options(kwargs: dict[str, Any]) -> tuple[bool, str | None]:
     return bool(kwargs.pop("machine_hop", False)), kwargs.pop("machine_listed_by", None)
 
 
-def _machine_transport(kwargs: dict[str, Any], *, sync: bool = False) -> None:
+def _machine_transport(
+    kwargs: dict[str, Any], *, sync: bool = False, table: TableSource | None = None
+) -> None:
     """Give an internal client the machine transport, unless the caller
     brought a transport of its own (a test's mock, a Unix socket)."""
     hop, listed_by = _machine_options(kwargs)
@@ -783,20 +785,40 @@ def _machine_transport(kwargs: dict[str, Any], *, sync: bool = False) -> None:
     cls = SyncMachineTransport if sync else MachineTransport
     limits = kwargs.get("limits") or httpx.Limits(max_connections=100, max_keepalive_connections=20)
     kwargs["transport"] = cls(
-        verify=kwargs["verify"], limits=limits, hop=hop, listed_by=listed_by, **options
+        verify=kwargs["verify"],
+        limits=limits,
+        table=table,
+        hop=hop,
+        listed_by=listed_by,
+        **options,
     )
 
 
-def _egress_token_guard(kwargs: dict[str, Any], *, sync: bool = False) -> None:
+def _egress_token_guard(
+    kwargs: dict[str, Any], *, sync: bool = False, table: TableSource | None = None
+) -> None:
     """Guard an egress client against sending an Eugene token in plain HTTP
-    (specs#137), unless the caller brought a transport or proxy of its own."""
-    if kwargs.get("transport") is not None or kwargs.get("mounts") or kwargs.get("proxy"):
-        return
-    kwargs.pop("transport", None)
-    options = {k: kwargs[k] for k in ("cert", "http1", "http2") if k in kwargs}
-    cls = SyncEgressTokenGuardTransport if sync else EgressTokenGuardTransport
-    limits = kwargs.get("limits") or httpx.Limits(max_connections=100, max_keepalive_connections=20)
-    kwargs["transport"] = cls(verify=kwargs["verify"], limits=limits, **options)
+    (specs#137) via an httpx request event hook, preserving `trust_env=True`
+    proxy mounts (`HTTPS_PROXY` / `HTTP_PROXY`)."""
+    source = table or machine_table
+    if sync:
+
+        def _sync_guard(request: httpx.Request) -> None:
+            _route(request, source(), egress=True)
+
+        hook: Any = _sync_guard
+    else:
+
+        async def _async_guard(request: httpx.Request) -> None:
+            _route(request, source(), egress=True)
+
+        hook = _async_guard
+
+    hooks = dict(kwargs.get("event_hooks") or {})
+    request_hooks = list(hooks.get("request") or [])
+    request_hooks.insert(0, hook)
+    hooks["request"] = request_hooks
+    kwargs["event_hooks"] = hooks
 
 
 __all__ = [

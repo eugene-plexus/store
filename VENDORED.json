@@ -10,10 +10,10 @@
       "sha256": "291d6e51414837e02dc776428d9952f1b181440c7f3b2a20ce88f0f6fcdbeb53"
     },
     "src/eugene_plexus_store/_http.py": {
-      "sha256": "90c8fbc2cf2e990303fd9b448c5d79a22cd1b3f6eff75132fce148aaade3036a"
+      "sha256": "e011d3a7a83b7e39d9cf1a4dd53394f8d6f24d6e71cb3aa9f79e995ca691bee6"
     },
     "src/eugene_plexus_store/_machine_transport.py": {
-      "sha256": "530c898d135a9964d18da4028ffda19fa84f09aedca8fee3be4448db89c90bda"
+      "sha256": "de0bf6c1063a6aecd87ecccafe940c6db46673ce45a4a0dbd8748fa7ae0f17c6"
     },
     "src/eugene_plexus_store/_private_files.py": {
       "sha256": "a18ea335ca7e3de19c0dccf6aa76ce3d2fb17cf93e123a6800f33c030ade1988"
